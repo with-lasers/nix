@@ -81,13 +81,20 @@ def done(path: Path, want=None) -> bool:
     if want is None:
         return True
     try:
-        return marker.read_text(encoding="utf-8").strip() == want
-    except OSError:
+        marked, size, mtime = marker.read_text(encoding="utf-8").strip().split()
+        st = path.stat()
+        return marked == want and int(size) == st.st_size and int(mtime) == st.st_mtime_ns
+    except (OSError, ValueError):
         return False
 
 
 def mark(path: Path, want=None):
-    write_file(path.with_name(path.name + ".done"), want or time.strftime("%Y-%m-%d %H:%M"))
+    if want:
+        st = path.stat()
+        text = f"{want} {st.st_size} {st.st_mtime_ns}"
+    else:
+        text = time.strftime("%Y-%m-%d %H:%M")
+    write_file(path.with_name(path.name + ".done"), text)
 
 
 def source_stamp(path: Path, source_id) -> bool:
@@ -299,10 +306,11 @@ def write_file(path: Path, text: str) -> None:
 def download(url: str, dst: Path, what: str, token=None, want=None, total=None, parts=4) -> None:
     """Resumable download with the size from the pinned table (a .done mark short-circuits).
     `want` is the sha256 the file is checked against: the picture reader's mmproj, and both model shards.
-    The mark records the digest it was checked against, so a prepared file is hashed once, not at every start."""
+    The mark records the digest, size and mtime it was checked at, so a prepared file is hashed once and a
+    replaced one is still noticed."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists() and done(dst):
-        if want and not named_by_hash(dst, want) and not done(dst, want):
+        if want and not done(dst, want):
             if not sha_ok(dst, want):
                 fail(f"{what}: on disk but its sha256 is not the published one", "delete it and run again")
             mark(dst, want)
