@@ -7,7 +7,7 @@
     devShells.ai = pkgs.mkShell {
       packages = with inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system}; [
         crush
-        opencode
+        opencode2
         pi
       ];
     };
