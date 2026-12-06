@@ -34,10 +34,7 @@
       url = "github:brumhard/krewfile";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    llm-agents = {
-      url = "github:numtide/llm-agents.nix";
-      inputs.treefmt-nix.follows = "treefmt-nix";
-    };
+    llm-agents.url = "github:numtide/llm-agents.nix";
     nix-firefox-addons = {
       url = "github:OsiPog/nix-firefox-addons";
       inputs.nixpkgs.follows = "nixpkgs";
