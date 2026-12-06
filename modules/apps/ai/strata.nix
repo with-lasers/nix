@@ -66,6 +66,7 @@
     prefetchArgs =
       [
         "--table-json ${sh tableJson}"
+        "--source-id ${sh (toString inputs.strata)}"
         "--family ${sh cfg.family}"
         "--model ${sh cfg.model}"
         "--context ${toString cfg.context}"
@@ -112,6 +113,7 @@
       ++ lib.optional (cfg.gpu != null) "--gpu ${sh cfg.gpu}"
       ++ lib.optional (cfg.sampling != {}) "--sampling-json ${sh samplingFile}"
       ++ lib.optional (cfg.mcpServers != {}) "--mcp-json ${sh mcpFile}"
+      ++ lib.optional (cfg.mcpServersFile != null) "--mcp-json ${sh cfg.mcpServersFile}"
       ++ map (arg: "--extra-arg=${sh arg}") cfg.extraEngineArgs;
 
     shutdownArg =
@@ -313,15 +315,18 @@
       };
 
       apiKeyFile = lib.mkOption {
-        type = lib.types.nullOr lib.types.path;
+        type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "File holding the API key; the downloader writes it into the run config.";
+        description = ''
+          Runtime path to the file holding the API key; the downloader writes it into the run config.
+          A string, not a Nix path, so a secret file is not copied into the world-readable store.
+        '';
       };
 
       hfTokenFile = lib.mkOption {
-        type = lib.types.nullOr lib.types.path;
+        type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "File holding a Hugging Face token (only needed for gated repositories).";
+        description = "Runtime path to a Hugging Face token (only needed for gated repositories); a string, not a Nix path.";
       };
 
       openFirewall = lib.mkOption {
@@ -501,6 +506,17 @@
         description = ''
           Tool servers, sent to the server as "mcp_servers". A stdio server needs command (and
           optionally args, env, cwd); a remote one needs url (and optionally headers, type).
+          The configuration is serialized into the Nix store, so put credentials in
+          mcpServersFile instead of env or headers.
+        '';
+      };
+
+      mcpServersFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          Runtime path to a JSON file holding the MCP servers. Use it instead of mcpServers when
+          env or headers carry credentials: that keeps them out of the world-readable Nix store.
         '';
       };
 
@@ -589,6 +605,18 @@
         {
           assertion = !isQwen4 || cfg.backend == "hip";
           message = "${namespace}.ai.strata: Qwen4's engine is built for HIP here; set backend = \"hip\".";
+        }
+        {
+          assertion = isQwen4 || cfg.backend == "hip" || cfg.enginePackage != mkEngine cfg.gfxArch;
+          message = "${namespace}.ai.strata: the packaged engine is built for HIP; a non-HIP backend needs enginePackage overridden.";
+        }
+        {
+          assertion = cfg.mcpServers == {} || cfg.mcpServersFile == null;
+          message = "${namespace}.ai.strata: set either mcpServers or mcpServersFile, not both.";
+        }
+        {
+          assertion = !cfg.mockEngine || cfg.host == "127.0.0.1" || cfg.host == "::1";
+          message = "${namespace}.ai.strata: the mock engine has no authentication; keep it on loopback.";
         }
         {
           assertion = !isQwen4 || cfg.vision == "off";
@@ -706,8 +734,6 @@
         wantedBy = ["multi-user.target"];
         wants = ["network-online.target"];
         after = ["network-online.target"];
-        restartIfChanged = false;
-        stopIfChanged = false;
 
         unitConfig = {
           StartLimitIntervalSec = 600;
@@ -730,18 +756,13 @@
             ExecStart = pkgs.writeShellScript "strata-prefetch-config" ''
               set -euo pipefail
               state=${sh cfg.stateDir}
-              before="$(sha256sum "$state/config.json" 2>/dev/null || true)"
               ${cfg.package}/bin/strata-prefetch \
               ${builtins.concatStringsSep " \\\n              " prefetchArgs}
-
-              after="$(sha256sum "$state/config.json" 2>/dev/null || true)"
-              if [ "$before" != "$after" ]; then
-                : > "$state/.config-changed"
-              fi
             '';
+            # A successful run may have rewritten the config or the prepared assets; restart the server
+            # so it picks them up.  try-restart is a no-op when it is not running yet.
             ExecStopPost = "+${pkgs.writeShellScript "strata-prefetch-done" ''
-              if [ "$SERVICE_RESULT" = success ] && [ -e ${cfg.stateDir}/.config-changed ]; then
-                rm -f ${cfg.stateDir}/.config-changed
+              if [ "$SERVICE_RESULT" = success ]; then
                 ${config.systemd.package}/bin/systemctl --no-block try-restart strata.service
               fi
             ''}";
