@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import fcntl
 import hashlib
 import json
 import os
@@ -73,12 +74,35 @@ def ok(msg):
     say(f"[strata-prefetch] ok: {msg}")
 
 
-def done(path: Path) -> bool:
-    return path.with_name(path.name + ".done").exists()
+def done(path: Path, want=None) -> bool:
+    marker = path.with_name(path.name + ".done")
+    if not marker.exists():
+        return False
+    if want is None:
+        return True
+    try:
+        return marker.read_text(encoding="utf-8").strip() == want
+    except OSError:
+        return False
 
 
-def mark(path: Path):
-    write_file(path.with_name(path.name + ".done"), time.strftime("%Y-%m-%d %H:%M"))
+def mark(path: Path, want=None):
+    write_file(path.with_name(path.name + ".done"), want or time.strftime("%Y-%m-%d %H:%M"))
+
+
+def source_stamp(path: Path, source_id) -> bool:
+    """The artifact at `path` was derived from this pinned source tree (no stamp: yes when unasked)."""
+    if not source_id:
+        return True
+    try:
+        return path.is_file() and path.read_text(encoding="utf-8").strip() == source_id
+    except OSError:
+        return False
+
+
+def stamp_source(path: Path, source_id) -> None:
+    if source_id:
+        write_file(path, source_id + "\n")
 
 
 def load_table(path) -> dict:
@@ -142,7 +166,7 @@ def chunk_bounds(total: int, parts: int) -> list:
     return [(i * size, min(total, (i + 1) * size)) for i in range(parts) if i * size < total]
 
 
-def open_stage(dst: Path, total: int) -> Path:
+def open_stage(dst: Path, total: int, parts: int) -> Path:
     """The folder a download in progress lives in, one file per range.  A single-file .part left by the
     older single-stream script becomes its first chunk, so a download that is half way through resumes."""
     stage = Path(str(dst) + ".part")
@@ -159,6 +183,11 @@ def open_stage(dst: Path, total: int) -> Path:
             fail(f"{dst.name}: the download in progress was for a different file ({meta.read_text(encoding='utf-8').strip()} bytes)",
                  "delete the .part folder and run again")
         meta.write_text(str(total))
+    layout = stage / "parts"
+    if layout.exists() and layout.read_text(encoding="utf-8").strip() != str(parts):
+        fail(f"{dst.name}: the download in progress used {layout.read_text(encoding='utf-8').strip()} ranges, not {parts}",
+             "delete the .part folder and run again (the chunks would be stitched out of order)")
+    layout.write_text(str(parts))
     return stage
 
 
@@ -252,24 +281,31 @@ def stitch(stage: Path, dst: Path, chunks: list, total: int):
 
 
 def write_file(path: Path, text: str) -> None:
-    """Write a file this run owns.  A copy left in the data dir by a run under another user (a hand-run of the
+    """Write a file this run owns, through a temporary file and an atomic rename: a server reading it never
+    sees half a config.  A copy left in the data dir by a run under another user (a hand-run of the
     downloader, or one under a different umask) cannot be truncated by the service, but the directory decides
     who may replace it, so an unwritable target is unlinked and written anew."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
-        path.write_text(text, encoding="utf-8")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
     except PermissionError:
+        tmp.unlink(missing_ok=True)
         path.unlink(missing_ok=True)
-        path.write_text(text, encoding="utf-8")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
 
 
 def download(url: str, dst: Path, what: str, token=None, want=None, total=None, parts=4) -> None:
     """Resumable download with the size from the pinned table (a .done mark short-circuits).
-    `want` is the sha256 the file is checked against when it is worth hashing: the picture reader's mmproj,
-    and a shard 2 going into the hash pool.  Shard 1 stays size-checked: a 40 GB re-hash at every start costs minutes."""
+    `want` is the sha256 the file is checked against: the picture reader's mmproj, and both model shards.
+    The mark records the digest it was checked against, so a prepared file is hashed once, not at every start."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists() and done(dst):
-        if want and not named_by_hash(dst, want) and not sha_ok(dst, want):
-            fail(f"{what}: on disk but its sha256 is not the published one", "delete it and run again")
+        if want and not named_by_hash(dst, want) and not done(dst, want):
+            if not sha_ok(dst, want):
+                fail(f"{what}: on disk but its sha256 is not the published one", "delete it and run again")
+            mark(dst, want)
         ok(f"{what} already present")
         return
     headers = token_headers()
@@ -284,17 +320,17 @@ def download(url: str, dst: Path, what: str, token=None, want=None, total=None, 
         if want and not named_by_hash(dst, want) and not sha_ok(dst, want):
             fail(f"{what}: already the right size but its sha256 is not the published one",
                  "delete it and run again")
-        mark(dst)
+        mark(dst, want)
         ok(f"{what} already present")
         return
-    stage = open_stage(dst, total)
+    stage = open_stage(dst, total, parts)
     prog = Progress(what, total)
     bounds = chunk_bounds(total, parts)
     names = [stage / f"chunk{i}" for i in range(len(bounds))]
     if total <= 0:
         fetch_stream(url, headers, names[0], prog)
     elif len(bounds) == 1:
-        fetch_range(url, headers, names[0], 0, bounds[0][1], prog)
+        fetch_range(url, headers, names[0], 0, bounds[0][1], prog, ranges=parts > 1)
     else:
         say(f"  {what}: {len(bounds)} ranges at once")
         with concurrent.futures.ThreadPoolExecutor(len(bounds)) as ex:
@@ -309,7 +345,7 @@ def download(url: str, dst: Path, what: str, token=None, want=None, total=None, 
     if want and not sha_ok(dst, want):
         dst.unlink()
         fail(f"{dst.name}: the sha256 does not match the published one", "delete it and run again")
-    mark(dst)
+    mark(dst, want)
     ok(f"{what} downloaded")
 
 
@@ -320,21 +356,26 @@ def pool_path(models: Path, sha: str) -> Path:
 
 
 def adopt_pool(dst: Path, store: Path) -> None:
-    """Move a shard 2 that is already on disk under its own name into the pool (a rename, not a copy)."""
+    """Move a shard 2 that is already on disk under its own name into the pool (a rename, not a copy).
+    The legacy copy is hashed even without a .done mark, so a complete download from the older layout is
+    adopted instead of fetched again."""
+    want = store.name[:-len(".gguf")] if store.name.endswith(".gguf") else None
     if dst.is_symlink():
         if Path(os.readlink(dst)) == store:
             return
         dst.unlink()
     elif dst.exists():
-        if done(dst) and sha_ok(dst, store.name[:-5]):
-            store.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(dst), str(store))
-            mark(store)
-            ok(f"{dst.name} moved into the hash pool: {store}")
-        elif done(dst):
-            fail(f"{dst.name}: on disk but its sha256 is not the published one", "delete it and run again")
-        else:
+        if not want or not sha_ok(dst, want):
+            if done(dst):
+                fail(f"{dst.name}: on disk but its sha256 is not the published one", "delete it and run again")
             dst.unlink()  # a partial file from the single-file layout: the pool copy is downloaded fresh
+            return
+        if store.exists():
+            return
+        store.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(dst), str(store))
+        mark(store, want)
+        ok(f"{dst.name} moved into the hash pool: {store}")
 
 
 def link(dst: Path, store: Path):
@@ -530,7 +571,10 @@ def gate_space(data: Path, plan: list, report=False, headroom=HEADROOM,
     table cannot size (Flash-Next: the pack and the MTP draft layer)."""
     need = 0
     for item in plan:
-        if item["dst"].exists() and done(item["dst"]):
+        dst = item["dst"]
+        # A complete file without its .done mark is still complete: `download` size-checks it and marks it.
+        present = dst.exists() and (done(dst) or (item["total"] and dst.stat().st_size == item["total"]))
+        if present:
             continue
         need += item["total"]
         if item["parts"] > 1 and item["total"] > 0:
@@ -547,8 +591,8 @@ def gate_space(data: Path, plan: list, report=False, headroom=HEADROOM,
 
 
 def plan_shards(fam: dict, a, table: dict, models: Path) -> tuple[list, list]:
-    """The shard downloads and the paths the model folder must have.  Shard 2 goes to the hash pool, so the
-    paths keep the pinned name as a symlink."""
+    """The shard downloads and the paths the model folder must have.  Both shards are verified against their
+    pinned sha256; shard 2 goes to the hash pool, so the paths keep the pinned name as a symlink."""
     base = "https://huggingface.co/" + fam["repo"] + "/resolve/" + fam["revision"] + "/"
     if fam["quantFolder"]:
         base += a.model + "/"
@@ -563,9 +607,8 @@ def plan_shards(fam: dict, a, table: dict, models: Path) -> tuple[list, list]:
         if e is None:
             fail(f"the pinned table has no shard {i} for {a.family}/{a.model}")
         dst = models / name
-        want = e["sha256"] if i == 2 else None
         plan.append({"url": base + name, "dst": pool_path(models, e["sha256"]) if i == 2 else dst,
-                     "what": f"{a.family}/{a.model} shard {i}", "want": want,
+                     "what": f"{a.family}/{a.model} shard {i}", "want": e["sha256"],
                      "total": e["bytes"], "parts": a.parts, "link": dst if i == 2 else None})
         paths.append(dst)
     return plan, paths
@@ -573,9 +616,10 @@ def plan_shards(fam: dict, a, table: dict, models: Path) -> tuple[list, list]:
 
 def qwen4_files(fam: dict, a) -> list:
     """The files one Qwen4 choice needs, in download order: the build, the PLE n-gram table it reads beside it,
-    then the MTP sidecar and the Loop file when they are wanted (upstream qwen4_family.files_of)."""
+    then the MTP sidecar or the Loop file (upstream qwen4_family.files_of).  Loop stands the draft layer down,
+    so its sidecar is neither downloaded nor counted."""
     names = [fam["builds"][a.model], fam["ple"][a.ple]]
-    if a.mtp != "off":
+    if a.mtp != "off" and a.loop != "on":
         names.append(fam["mtp"])
     if a.loop == "on":
         names.append(fam["loop"])
@@ -598,14 +642,21 @@ def qwen4_tokenizer(fam: dict, a, pack: Path, token=None) -> Path:
     """The tokenizer directory serve reads: the four published HF files (tokenizer/, pinned by size and sha256)
     converted by upstream tools/strata_tokenizer.py, which writes <pack>/tokenizer/ (pre qwen35)."""
     out = pack / fam["tokenizer"]["dir"]
-    if (out / "vocab.json").is_file() and (out / "chat_template.jinja").is_file():
-        return out
     raw = pack / (fam["tokenizer"]["dir"] + "-hf")
+    ready = (out / "vocab.json").is_file() and (out / "chat_template.jinja").is_file()
+    if ready and source_stamp(out / ".source", a.source_id):
+        return out
+    if out.exists() and not source_stamp(out / ".source", a.source_id):
+        shutil.rmtree(out)
+    if raw.exists() and not source_stamp(raw / ".source", a.source_id):
+        shutil.rmtree(raw)
     for name, e in fam["tokenizer"]["files"].items():
         download(fam["repo"] + "/" + fam["tokenizer"]["dir"] + "/" + name, raw / name,
                  f"tokenizer {name}", token=token, want=e["sha256"], total=e["bytes"], parts=a.parts)
     import strata_tokenizer
     strata_tokenizer.extract_hf(raw, pack, pre=fam["tokenizer"]["pre"])
+    stamp_source(out / ".source", a.source_id)
+    stamp_source(raw / ".source", a.source_id)
     ok(f"tokenizer: {out}")
     return out
 
@@ -645,10 +696,15 @@ def qwen4_main(a, fam: dict) -> int:
     pack = data / "packs" / (fam["tag"] + a.model.lower())
     token = Path(a.hf_token_file).read_text(encoding="utf-8").strip() if a.hf_token_file else None
     plan = qwen4_plan(fam, a, models)
-    gate_space(data, plan, report=a.dry_run, headroom=1 << 30, room="the tokenizer and the download's own copy")
+    tok_dir = pack / fam["tokenizer"]["dir"]
+    tok_ready = ((tok_dir / "vocab.json").is_file() and (tok_dir / "chat_template.jinja").is_file()
+                 and source_stamp(tok_dir / ".source", a.source_id))
+    gate_space(data, plan, report=a.dry_run, headroom=0 if tok_ready else 1 << 30,
+               room="the tokenizer and the download's own copy")
 
+    uses_mtp = a.mtp != "off" and a.loop != "on"
     weights = fam["files"][fam["builds"][a.model]]["bytes"]
-    if a.mtp != "off":
+    if uses_mtp:
         weights += fam["files"][fam["mtp"]]["bytes"]
     if a.loop == "on":
         weights += fam["files"][fam["loop"]]["bytes"]
@@ -664,7 +720,7 @@ def qwen4_main(a, fam: dict) -> int:
 
     # The draft layer is allocated last, out of the VRAM the tier keeps free: too small a reserve ends in
     # "MTP init: cudaMalloc (MTP scratch + KV): out of memory" and the whole start fails.
-    if a.mtp != "off":
+    if uses_mtp:
         keep = a.vram_reserve or 1000   # the engine raises its own 640 MiB to 1000 while the draft layer is on
         say(f"[strata-prefetch] the draft layer is built out of the {keep} MiB kept free (--vram-reserve) once the "
             f"experts took the card: {fam['files'][fam['mtp']]['bytes'] / 2**20:.0f} MiB of weights, plus its "
@@ -705,6 +761,7 @@ def qwen4_main(a, fam: dict) -> int:
         # the Flash-Next spelling (--vram-reserve-mib) is not this engine's: it takes the reserve in MiB as
         # --vram-reserve, and it is what the draft layer's weights, scratch and K/V are allocated from
         args += ["--vram-reserve", str(a.vram_reserve)]
+    args += a.extra_arg
     cfg = {"exe": a.engine, "args": args, "cwd": str(SHARE), "tokenizer": str(tok),
            "model_name": fam["tag"] + a.model.lower(), "arch": fam["arch"],
            "log": str(data / f"engine-{fam['tag']}{a.model.lower()}.log"),
@@ -714,7 +771,7 @@ def qwen4_main(a, fam: dict) -> int:
         # the Loop stands in for the draft layer on this engine (qwen4_family.loop_drops_mtp): no qwen4_mtp
         cfg["qwen4_loop"] = str(models / fam["loop"])
         cfg["loop_direct_t1"] = True
-    elif a.mtp != "off":
+    elif uses_mtp:
         # serve turns the sidecar into `--mtp FILE --spec 2` at the start (qwen4_family.mtp_engine_args)
         cfg["qwen4_mtp"] = str(models / fam["mtp"])
         cfg["qwen4_mtp_mode"] = "on" if a.mtp == "on" else "auto"
@@ -737,7 +794,7 @@ def qwen4_main(a, fam: dict) -> int:
     if a.emit_config:
         out = Path(a.emit_config)
         write_file(out, json.dumps(cfg, indent=1))
-        if a.api_key_file:
+        if a.api_key_file or a.mcp_json:
             os.chmod(out, stat.S_IRUSR | stat.S_IWUSR)
         ok(f"config written: {out}")
     return 0
@@ -756,8 +813,11 @@ def main() -> int:
                     choices=sorted([*table["families"], table["qwen4"]["family"]]))
     ap.add_argument("--model", default="IQ2_XS",
                     choices=sorted([*table["quants"], *table["qwen4"]["builds"]]))
-    ap.add_argument("--context", type=int, default=32768, choices=sorted(table["contexts"]))
+    ap.add_argument("--context", type=int, default=32768,
+                    choices=sorted(set(table["contexts"]) | set(table["qwen4"]["contexts"])))
     ap.add_argument("--data-dir", required=True)
+    ap.add_argument("--source-id",
+                    help="the pinned Strata source tree: derived packs and tokenizers stamped with it are rebuilt when it changes")
     ap.add_argument("--gguf-dir", help="a directory holding the family's shard files already downloaded")
     ap.add_argument("--low-ram", choices=["on", "off"], help="default: on when the experts would not fit the RAM")
     ap.add_argument("--vision", choices=["off", "auto", "cpu", "gpu"], default="auto",
@@ -807,6 +867,15 @@ def main() -> int:
                          "is built out of (0 leaves the engine's 640 MiB, raised to 1000 with the draft layer)")
     a = ap.parse_args()
 
+    if not a.dry_run:
+        data_root = Path(a.data_dir)
+        try:
+            data_root.mkdir(parents=True, exist_ok=True)
+            lock = open(data_root / ".prefetch.lock", "w")
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            fail(f"another prefetch is already preparing {a.data_dir} ({e})", "wait for it to finish, or stop it")
+
     if a.family == table["qwen4"]["family"]:
         return qwen4_main(a, table["qwen4"])
 
@@ -851,7 +920,19 @@ def main() -> int:
                      "dst": mmproj, "what": f"picture reader {v['file']}", "want": v["sha256"],
                      "total": v["bytes"], "parts": a.parts, "link": None})
 
-    gate_space(data, plan, report=a.dry_run)
+    # A shard 2 left at its pinned name by the older layout is moved into the hash pool before the plan is
+    # gated and downloaded, so a complete legacy copy is not fetched again.
+    for it in plan:
+        if it["link"]:
+            adopt_pool(it["link"], it["dst"])
+
+    pack_ready = ((pack / "native_experts.txt").exists() and (pack / "tokenizer" / "vocab.json").exists()
+                  and source_stamp(pack / ".source", a.source_id))
+    experts_ready = low_ram != "on" or (pack / "experts.bin").exists()
+    mtp_ready = ((rt / "experts.bin").exists() and (rt / "draft_vocab.bin").exists()
+                 and source_stamp(rt / ".source", a.source_id))
+    headroom = 0 if (pack_ready and experts_ready and mtp_ready) else HEADROOM
+    gate_space(data, plan, report=a.dry_run, headroom=headroom)
 
     if a.dry_run:
         say(f"[strata-prefetch] plan for {a.family}/{a.model} (context {a.context}, vision {mode}, "
@@ -873,7 +954,6 @@ def main() -> int:
                  want=it["want"], total=it["total"], parts=a.parts)
     for it in plan:
         if it["link"]:
-            adopt_pool(it["link"], it["dst"])
             link(it["link"], it["dst"])
             ok(f"{it['what']} linked: {it['link']} -> {it['dst']}")
 
@@ -888,9 +968,12 @@ def main() -> int:
     if ple is None:
         fail("the model has no per_layer_token_embd tensor (is this a Qwen3.8-Flash-Next GGUF?)")
 
-    if not (pack / "native_experts.txt").exists() or not (pack / "tokenizer" / "vocab.json").exists():
+    if not pack_ready:
+        if a.source_id and pack.exists() and not source_stamp(pack / ".source", a.source_id):
+            shutil.rmtree(pack)
         say("[strata-prefetch] building the pack (iq_pack.py, a few minutes) ...")
         run_tool("iq_pack.py", "--gguf", shard1, "--out", pack)
+        stamp_source(pack / ".source", a.source_id)
         ok(f"pack built: {pack}")
     else:
         ok(f"pack already built: {pack}")
@@ -901,13 +984,16 @@ def main() -> int:
             run_tool("iq_pack.py", "--gguf", shard1, "--out", pack, "--experts-bin")
         ok("low-RAM mode: the engine maps experts from the pack's experts.bin")
 
-    if not (rt / "experts.bin").exists():
+    if not mtp_ready:
+        if a.source_id and rt.exists() and not source_stamp(rt / ".source", a.source_id):
+            shutil.rmtree(rt)
         say("[strata-prefetch] fetching and packing the MTP draft layer (~5 GB, once) ...")
         run_tool("mtp_fetch.py", "fetch", "--out", mtp)
         run_tool("mtp_pack.py", "--src", mtp, "--experts", "q2_0", "--out", mtp / "mtp-q2_0.gguf")
         run_tool("mtp_rt.py", "--gguf", mtp / "mtp-q2_0.gguf", "--out", rt)
         if not (rt / "draft_vocab.bin").exists():
             shutil.copyfile(DATA / "draft_vocab.bin", rt / "draft_vocab.bin")
+        stamp_source(rt / ".source", a.source_id)
         ok(f"MTP ready: {rt}")
     else:
         if not (rt / "draft_vocab.bin").exists():
@@ -988,7 +1074,7 @@ def main() -> int:
             cfg["vision"] = vision_block
         out = Path(a.emit_config)
         write_file(out, json.dumps(cfg, indent=1))
-        if a.api_key_file:
+        if a.api_key_file or a.mcp_json:
             os.chmod(out, stat.S_IRUSR | stat.S_IWUSR)
         ok(f"config written: {out}")
     return 0
