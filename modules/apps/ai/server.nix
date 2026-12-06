@@ -66,12 +66,10 @@
         })
       ];
 
-      # Overrides the <services.llama-cpp> options
       systemd.services.llama-cpp.serviceConfig = {
         SupplementaryGroups = [cfg.group];
       };
 
-      # Data is stored in /var/{cache,lib}/llama-cpp
       services.llama-cpp = {
         enable = true;
         package = pkgs.llama-cpp.override {
@@ -84,10 +82,10 @@
         settings = {
           inherit (cfg) port host;
           models-dir = cfg.modelsDir;
-          models-max = 1; # Force swapping models
-          cache-ram = "-1"; # (default: 8192 MB)
-          ctx-size = "0"; # Context size (flags: -c)
-          gpu-layers = "all"; # fit everything in VRAM (flags: -ngl / --n-gpu-layers)
+          models-max = 1;
+          cache-ram = "-1";
+          ctx-size = "0";
+          gpu-layers = "all";
         };
       };
     };
