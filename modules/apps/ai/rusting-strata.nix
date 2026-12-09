@@ -95,6 +95,10 @@ in {
       // lib.optionalAttrs (cfg.model != null) {model = cfg.model;}
     );
 
+    servedPaths =
+      [cfg.dataDir cfg.cacheDir models.dir]
+      ++ lib.optional (cfg.model != null) cfg.model;
+
     serve = pkgs.writeShellScript "rusting-strata-serve" ''
       set -euo pipefail
       exec ${cfg.package}/bin/rustingstrata serve ${lib.escapeShellArgs args}
@@ -292,7 +296,7 @@ in {
             ExecStart = "${serve}";
             NoNewPrivileges = true;
             ProtectSystem = "strict";
-            ProtectHome = true;
+            ProtectHome = !(lib.any (path: lib.hasPrefix "/home/" path) servedPaths);
             PrivateTmp = true;
             ReadWritePaths = ["-${cfg.dataDir}" "-${cfg.cacheDir}" "-${models.dir}"];
             ProtectClock = true;
