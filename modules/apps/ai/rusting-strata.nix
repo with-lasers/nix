@@ -66,6 +66,14 @@ in {
       cuda = [pkgs.cudaPackages.cudatoolkit];
     };
 
+    cudaDevices = [
+      "char-nvidiactl"
+      "char-nvidia-modeset"
+      "char-nvidia-uvm"
+      "char-nvidia-uvm-tools"
+      "char-nvidia0"
+    ];
+
     runtimeLibraries =
       if backend != null && backendLibraries ? ${backend}
       then backendLibraries.${backend}
@@ -299,7 +307,7 @@ in {
             LockPersonality = true;
             MemoryDenyWriteExecute = false;
             DevicePolicy = "closed";
-            DeviceAllow = cfg.deviceAllow;
+            DeviceAllow = cfg.deviceAllow ++ lib.optionals (backend == "cuda") cudaDevices;
           }
           // lib.optionalAttrs (cfg.environmentFile != null) {
             EnvironmentFile = cfg.environmentFile;
