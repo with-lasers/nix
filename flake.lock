@@ -424,9 +424,26 @@
         "nixpkgs": "nixpkgs_3",
         "nixpkgs-terraform": "nixpkgs-terraform",
         "preservation": "preservation",
+        "rusting-strata": "rusting-strata",
         "strata": "strata",
         "systems": "systems_5",
         "treefmt-nix": "treefmt-nix"
+      }
+    },
+    "rusting-strata": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796774293,
+        "narHash": "sha256-W3+Lmtf9LTwM/5WgXJ3MTvUNXWIVaZ4pVoj61/fSEQg=",
+        "owner": "RustingStudio",
+        "repo": "RustingStrata",
+        "rev": "48313199696d0ed1e5e38a44892afb2880148119",
+        "type": "github"
+      },
+      "original": {
+        "owner": "RustingStudio",
+        "repo": "RustingStrata",
+        "type": "github"
       }
     },
     "strata": {
