@@ -56,6 +56,8 @@ in {
   }: let
     cfg = config.${namespace}.ai.rusting-strata;
 
+    models = config.${namespace}.ai.models;
+
     backend = cfg.settings.backend or null;
 
     backendLibraries = {
@@ -72,7 +74,7 @@ in {
     args = lib.cli.toCommandLineGNU {} (
       {
         addr = "${cfg.host}:${toString cfg.port}";
-        "models-dir" = cfg.modelsDir;
+        "models-dir" = models.dir;
       }
       // lib.optionalAttrs (cfg.model != null) {model = cfg.model;}
       // cfg.settings
@@ -103,12 +105,6 @@ in {
           which is what the chat page and /v1/models offer.
           A string, not a Nix path, so a multi-gigabyte file is not copied into the store.
         '';
-      };
-
-      modelsDir = lib.mkOption {
-        type = lib.types.str;
-        default = "/srv/llm";
-        description = "Folder of .gguf models the server offers (--models-dir).";
       };
 
       dataDir = lib.mkOption {
@@ -175,12 +171,6 @@ in {
         description = "Primary group of that user.";
       };
 
-      modelsGroup = lib.mkOption {
-        type = lib.types.str;
-        default = "models";
-        description = "Group that can read the model files.";
-      };
-
       extraGroups = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = ["video" "render"];
@@ -222,12 +212,11 @@ in {
 
       hardware.graphics.enable = lib.mkDefault (cfg.settings.gpu or false);
 
-      users.groups.${cfg.modelsGroup} = {};
       users.groups.${cfg.group} = {};
       users.users.${cfg.user} = {
         isSystemUser = true;
         group = cfg.group;
-        extraGroups = [cfg.modelsGroup] ++ cfg.extraGroups;
+        extraGroups = [models.group] ++ cfg.extraGroups;
       };
 
       systemd.tmpfiles.rules = [
@@ -266,7 +255,7 @@ in {
             Type = "simple";
             User = cfg.user;
             Group = cfg.group;
-            SupplementaryGroups = [cfg.modelsGroup] ++ cfg.extraGroups;
+            SupplementaryGroups = [models.group] ++ cfg.extraGroups;
             WorkingDirectory = cfg.dataDir;
             UMask = "0007";
             TimeoutStartSec = "infinity";
@@ -278,7 +267,7 @@ in {
             ProtectSystem = "strict";
             ProtectHome = true;
             PrivateTmp = true;
-            ReadWritePaths = ["-${cfg.dataDir}" "-${cfg.cacheDir}" "-${cfg.modelsDir}"];
+            ReadWritePaths = ["-${cfg.dataDir}" "-${cfg.cacheDir}" "-${models.dir}"];
             ProtectClock = true;
             ProtectKernelTunables = true;
             ProtectKernelModules = true;
