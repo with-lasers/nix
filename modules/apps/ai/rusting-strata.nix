@@ -132,6 +132,8 @@ in {
         description = ''
           XDG_DATA_HOME of the service:
           where chats, projects, usage.json and the default models folder live.
+          Added to preservation.preserveAt, so the host has to import a module
+          that provides that option, such as the storage module.
         '';
       };
 
@@ -254,6 +256,12 @@ in {
         "d ${cfg.dataDir} 0750 ${cfg.user} ${cfg.group} - -"
         "d ${cfg.cacheDir} 0750 ${cfg.user} ${cfg.group} - -"
       ];
+
+      preservation.preserveAt = let
+        inherit (config.${namespace}.storage) persist;
+      in {
+        ${persist.mountpoint}.directories = [cfg.dataDir];
+      };
 
       environment.systemPackages = [cfg.package];
 
