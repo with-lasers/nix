@@ -79,12 +79,12 @@ in {
       else "${cfg.host}:${toString cfg.port}";
 
     args = lib.cli.toCommandLineGNU {} (
-      {
+      cfg.settings
+      // {
         addr = address;
         "models-dir" = models.dir;
       }
       // lib.optionalAttrs (cfg.model != null) {model = cfg.model;}
-      // cfg.settings
     );
 
     serve = pkgs.writeShellScript "rusting-strata-serve" ''
