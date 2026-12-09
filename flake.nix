@@ -51,10 +51,6 @@
       url = "github:RustingStudio/RustingStrata";
       flake = false;
     };
-    strata = {
-      url = "github:Niko1221/Strata";
-      flake = false;
-    };
     systems.url = "github:nix-systems/default";
     treefmt-nix = {
       url = "github:numtide/treefmt-nix";
