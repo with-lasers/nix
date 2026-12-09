@@ -190,10 +190,22 @@ in {
         description = "systemd DeviceAllow entries for the GPU.";
       };
 
+      environmentFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "/run/secrets/rusting-strata.env";
+        description = ''
+          Runtime file with one KEY=value per line, read by the unit.
+          Tokens belong here: the unit environment is readable from the store.
+          systemd reads it as root before dropping privileges, so a 0400
+          root-owned sops-nix secret under /run/secrets works unchanged.
+        '';
+      };
+
       extraEnvironment = lib.mkOption {
         type = lib.types.attrsOf lib.types.str;
         default = {};
-        description = "Extra environment for the unit, such as STRATA_PRELOAD or HF_TOKEN.";
+        description = "Extra environment for the unit, such as STRATA_PRELOAD.";
       };
 
       extraServiceConfig = lib.mkOption {
@@ -288,6 +300,9 @@ in {
             MemoryDenyWriteExecute = false;
             DevicePolicy = "closed";
             DeviceAllow = cfg.deviceAllow;
+          }
+          // lib.optionalAttrs (cfg.environmentFile != null) {
+            EnvironmentFile = cfg.environmentFile;
           }
           // cfg.extraServiceConfig;
       };
