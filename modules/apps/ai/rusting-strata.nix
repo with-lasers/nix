@@ -71,9 +71,16 @@ in {
       then backendLibraries.${backend}
       else [];
 
+    isValidIpv6 = str: (builtins.tryEval (builtins.deepSeq (lib.network.ipv6.fromString str) true)).success;
+
+    address =
+      if isValidIpv6 cfg.host
+      then "[${cfg.host}]:${toString cfg.port}"
+      else "${cfg.host}:${toString cfg.port}";
+
     args = lib.cli.toCommandLineGNU {} (
       {
-        addr = "${cfg.host}:${toString cfg.port}";
+        addr = address;
         "models-dir" = models.dir;
       }
       // lib.optionalAttrs (cfg.model != null) {model = cfg.model;}
