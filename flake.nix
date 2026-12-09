@@ -47,8 +47,8 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     nixpkgs-terraform.url = "github:stackbuilders/nixpkgs-terraform";
     preservation.url = "github:nix-community/preservation";
-    strata = {
-      url = "github:Niko1221/Strata";
+    rusting-strata = {
+      url = "github:RustingStudio/RustingStrata";
       flake = false;
     };
     systems.url = "github:nix-systems/default";
